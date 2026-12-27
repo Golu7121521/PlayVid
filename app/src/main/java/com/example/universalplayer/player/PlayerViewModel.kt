@@ -18,6 +18,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.datasource.DataSpec
+import kotlinx.coroutines.Dispatchers
+import com.example.universalplayer.download.DownloadSpec
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -106,6 +110,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var autoRetry = false
     private var lastVideoKey: String? = null
     private var lastKeys: List<String> = emptyList()
+    private var toCache: List<Pair<Fmt, String>> = emptyList()
+    private var cacheJob: Job? = null
+    private var writers: List<CacheWriter> = emptyList()
     private val rememberedHeight = HashMap<String, Int>()
 
     /** true = portrait video, false = landscape, null = unknown yet */
@@ -236,6 +243,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (!auto) autoRetry = false
         saveProgress()
         job?.cancel()
+        stopPrefetch()
+        toCache = emptyList()
+        resolved = null
         currentUrl = u
         _load.value = LoadState.Loading
         player.stop()
@@ -273,6 +283,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 player.playbackParameters = player.playbackParameters.withSpeed(userSpeed)
                 player.playWhenReady = true
                 player.prepare()
+                if (!r.direct) prefetch()
                 _load.value = LoadState.Ready
                 val base = queue.getOrNull(queueIndex)
                 val histTitle = saved?.title?.takeIf { it.isNotBlank() && it != u }
@@ -293,6 +304,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun close() {
         saveProgress()
         job?.cancel()
+        stopPrefetch()
         player.stop()
         player.clearMediaItems()
         currentUrl = null
@@ -318,6 +330,44 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         return if (needsLogin) "$base\n\nTip: open Advanced tab > Site login and sign in (age-restricted / private videos)." else base
     }
 
+    // ---------------------------------------------------------------- download
+    /** What would be saved for the video on screen. null = not downloadable (loading, live, DRM). */
+    val page: String? get() = currentUrl
+
+    fun downloadSpec(): DownloadSpec? {
+        val r = resolved ?: return null
+        val page = currentUrl ?: return null
+        if (_load.value !is LoadState.Ready || r.isLive || player.isCurrentMediaItemLive || opts.hasDrm) return null
+        val durMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: (r.durationSec * 1000).toLong()
+        val title = _title.value.ifBlank { r.title }
+        if (r.direct) {
+            val h = player.videoFormat?.height?.takeIf { it > 0 } ?: 0
+            val bitrate = player.videoFormat?.bitrate?.takeIf { it > 0 } ?: 0
+            val selector = if (h > 0) "bv*[height<=$h]+ba/b[height<=$h]/b" else "bv*+ba/b"
+            return DownloadSpec(page, r.directUrl!!, title, selector, h, durMs, bitrate / 8L * (durMs / 1000), opts, opts.headers())
+        }
+        val vids = r.formats.filter { it.vcodec != "none" }
+        val auds = audioFmts(r)
+        val cands = vids.filter { selHeight == 0 || it.height == selHeight }.ifEmpty { vids }
+        val videoOnly = cands.filter { it.acodec == "none" }
+        val v = if (videoOnly.isNotEmpty() && auds.isNotEmpty())
+            videoOnly.sortedWith(compareByDescending<Fmt> { codecScore(it.vcodec) }.thenByDescending { it.tbr }).first()
+        else cands.filter { it.acodec != "none" }.maxByOrNull { it.tbr } ?: cands.firstOrNull()
+        val a = if (v == null || v.acodec == "none") {
+            auds.filter { langKey(it) == selLang }.ifEmpty { auds }
+                .sortedWith(compareByDescending<Fmt> { it.acodec.startsWith("mp4a") }.thenByDescending { it.tbr })
+                .firstOrNull()
+        } else null
+        val main = v ?: a ?: return null
+        val h = v?.height ?: 0
+        val ids = listOfNotNull(v?.id, a?.id).joinToString("+")
+        val fallback = if (h > 0) "bv*[height<=$h]+ba/b[height<=$h]/b" else "bv*+ba/b"
+        val size = (v?.size ?: 0L) + (a?.size ?: 0L)
+        // no format id = Instagram backup page: download the video address itself
+        return if (main.id == null) DownloadSpec(page, main.url, title, "b", h, durMs, size, opts, main.headers)
+        else DownloadSpec(page, r.webUrl, title, "$ids/$fallback", h, durMs, size, opts, opts.headers())
+    }
+
     // ---------------------------------------------------------------- format mode
     private fun heights(r: Resolved) =
         r.formats.filter { it.vcodec != "none" && it.height > 0 }.map { it.height }.distinct().sortedDescending()
@@ -340,17 +390,40 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val http = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(f.headers)
-        val dsf: DataSource.Factory = if (cacheKey != null) {
-            CacheDataSource.Factory()
-                .setCache(ShortCache.get(getApplication()))
-                .setUpstreamDataSourceFactory(http)
-                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        } else http
+        val dsf: DataSource.Factory = if (cacheKey != null) cached(http) else http
         val item = MediaItem.Builder().setUri(f.url).apply {
             if (f.protocol.contains("m3u8")) setMimeType(MimeTypes.APPLICATION_M3U8)
-            if (cacheKey != null) setCustomCacheKey(cacheKey)
+            // HLS has many segment files: each must be cached under its own address
+            if (cacheKey != null && !f.protocol.contains("m3u8")) setCustomCacheKey(cacheKey)
         }.build()
         return DefaultMediaSourceFactory(dsf).createMediaSource(item)
+    }
+
+    private fun cached(http: DefaultHttpDataSource.Factory) = CacheDataSource.Factory()
+        .setCache(ShortCache.get(getApplication()))
+        .setUpstreamDataSourceFactory(http)
+        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+
+    private fun stopPrefetch() {
+        writers.forEach { it.cancel() }
+        cacheJob?.cancel()
+        writers = emptyList()
+    }
+
+    /** Saves the whole short clip, even if the user leaves before it has played fully. */
+    private fun prefetch() {
+        stopPrefetch()
+        val list = toCache.map { (f, key) ->
+            val http = DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setDefaultRequestProperties(f.headers)
+            val spec = DataSpec.Builder().setUri(f.url).setKey(key).build()
+            CacheWriter(cached(http).createDataSource(), spec, null, null)
+        }
+        writers = list
+        cacheJob = viewModelScope.launch(Dispatchers.IO) {
+            list.forEach { w -> runCatching { w.cache() } }
+        }
     }
 
     private fun subSource(s: SubTrack): MediaSource {
@@ -367,10 +440,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         fun pickAudio() = audios.filter { langKey(it) == lang }.maxByOrNull { it.tbr } ?: audios.maxByOrNull { it.tbr }!!
 
         val keys = mutableListOf<String>()
+        val full = mutableListOf<Pair<Fmt, String>>()
         fun s(f: Fmt, kind: String): MediaSource {
-            val k = if (r.isShort && !f.protocol.contains("m3u8"))
-                "${r.webUrl}|$kind|${if (kind == "a") langKey(f) else f.height.toString()}" else null
-            if (k != null) { keys += k; if (kind == "v") lastVideoKey = k }
+            val k = if (r.isShort)
+                "${Resolver.stableUrl(r.webUrl)}|$kind|${if (kind == "a") langKey(f) else f.height.toString()}" else null
+            if (k != null) {
+                keys += k
+                if (kind == "v") lastVideoKey = k
+                if (!f.protocol.contains("m3u8")) full += f to k
+            }
             return src(f, k)
         }
 
@@ -387,6 +465,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (v.acodec == "none" && audios.isNotEmpty()) listOf(s(v, "v"), s(pickAudio(), "a")) else listOf(s(v, "v"))
         }
         lastKeys = keys.toList()
+        toCache = full.toList()
         val all = main + r.subs.map { subSource(it) }
         return if (all.size == 1) all[0] else MergingMediaSource(*all.toTypedArray())
     }
@@ -406,6 +485,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         player.setMediaSource(buildSource(r, selHeight, selLang), if (r.isLive) C.TIME_UNSET else pos)
         player.prepare()
         player.playWhenReady = play
+        prefetch()
         updateFormatOptions()
     }
 

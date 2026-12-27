@@ -89,4 +89,6 @@ dependencies {
 
     // yt-dlp wrapper: supports 1000+ sites (YouTube, Vimeo, X, Instagram, Facebook, TikTok ...)
     implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")
+    // joins separate video + audio streams of downloads
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.2")
 }

@@ -54,6 +54,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.universalplayer.findActivity
+import com.example.universalplayer.download.DownloadSpec
+import com.example.universalplayer.download.Downloader
 import com.example.universalplayer.formatTime
 import com.example.universalplayer.player.LoadState
 import com.example.universalplayer.player.PlayerViewModel
@@ -83,6 +85,11 @@ fun PlayerScreen(vm: PlayerViewModel, inPip: Boolean, onBack: () -> Unit, onEnte
     var menu by remember { mutableStateOf(MenuType.None) }
     var resize by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var boosting by remember { mutableStateOf(false) }
+    var spec by remember { mutableStateOf<DownloadSpec?>(null) }
+    var resumeAfter by remember { mutableStateOf(false) }
+    val downloads by Downloader.progress.collectAsState()
+    // false for live and DRM protected videos
+    val canSave = remember(load, ui.isLive, ui.durationMs, title) { vm.downloadSpec() != null }
     var flashSide by remember { mutableIntStateOf(0) }
     var flashTotal by remember { mutableIntStateOf(0) }
     var flashKey by remember { mutableIntStateOf(0) }
@@ -322,6 +329,16 @@ fun PlayerScreen(vm: PlayerViewModel, inPip: Boolean, onBack: () -> Unit, onEnte
                         if (Build.VERSION.SDK_INT >= 26) {
                             CtrlIcon(Icons.Rounded.PictureInPictureAlt, "Picture in picture", onClick = onEnterPip)
                         }
+                        if (canSave) {
+                            DownloadButton(downloads[vm.page]) {
+                                vm.downloadSpec()?.let {
+                                    resumeAfter = ui.isPlaying
+                                    vm.pause()
+                                    spec = it
+                                }
+                                touch++
+                            }
+                        }
                         CtrlIcon(Icons.Rounded.Lock, "Lock controls") { locked = true; controls = true; touch++ }
                     }
 
@@ -356,6 +373,13 @@ fun PlayerScreen(vm: PlayerViewModel, inPip: Boolean, onBack: () -> Unit, onEnte
                             }
                         }
                     }
+                }
+            }
+
+            spec?.let { s ->
+                DownloadDialog(s) {
+                    spec = null
+                    if (resumeAfter) vm.player.play()
                 }
             }
 

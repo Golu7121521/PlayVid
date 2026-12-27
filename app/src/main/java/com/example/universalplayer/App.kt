@@ -26,6 +26,7 @@ object AppInit {
         thread(name = "ytdlp-init") {
             try {
                 YoutubeDL.getInstance().init(app)
+                com.yausername.ffmpeg.FFmpeg.getInstance().init(app)
                 ready.complete(Unit)
             } catch (e: Throwable) {
                 ready.completeExceptionally(e)

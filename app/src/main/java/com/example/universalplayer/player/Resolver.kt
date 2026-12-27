@@ -21,7 +21,9 @@ data class Fmt(
     val tbr: Double,
     val lang: String?,
     val langPref: Int,
-    val headers: Map<String, String>
+    val headers: Map<String, String>,
+    val id: String? = null,
+    val size: Long = 0
 )
 
 data class SubTrack(val url: String, val lang: String, val label: String, val mime: String)
@@ -38,8 +40,11 @@ data class Resolved(
     val webUrl: String,
     val durationSec: Double = 0.0
 ) {
-    /** Reel / Short style clip (<= 60 s, not live): cached on disk + in memory until the app restarts. */
-    val isShort: Boolean get() = !direct && !isLive && durationSec > 0.0 && durationSec <= 60.0
+    /** Reel / Short style clip (<= 3 min, not live): cached on disk + in memory until the app restarts. */
+    val isShort: Boolean get() = !direct && !isLive && (
+        (durationSec > 0.0 && durationSec <= 180.0) ||
+            (durationSec <= 0.0 && (webUrl.contains("/shorts/") || webUrl.contains("/reel")))
+        )
 }
 
 object Resolver {
@@ -47,7 +52,12 @@ object Resolver {
         setOf("mp4", "webm", "mkv", "mov", "m4v", "3gp", "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav")
 
     private val memo = java.util.concurrent.ConcurrentHashMap<String, Resolved>()
-    private fun memoKey(url: String, o: PlayOptions) = url + "|" + o.toJson().toString()
+    private fun memoKey(url: String, o: PlayOptions) = stableUrl(url) + "|" + o.toJson().toString()
+
+    /** Same clip shared twice gets different tracking parameters: drop them so the cache is reused. */
+    fun stableUrl(url: String): String = url
+        .replace(Regex("(?<=[?&])(igsh|igshid|si|feature|utm_[a-z]+)=[^&#]*&?"), "")
+        .trimEnd('?', '&')
     fun forget(url: String, o: PlayOptions) { memo.remove(memoKey(url, o)) }
 
     private fun directKind(url: String): String? {
@@ -148,11 +158,14 @@ object Resolver {
                 val ac = f.str("acodec") ?: "unknown"
                 if (vc == "none" && ac == "none") continue
                 val h = headersOf(f.optJSONObject("http_headers")).ifEmpty { defHeaders } + o.headers()
+                val size = f.optLong("filesize", 0L).takeIf { it > 0 }
+                    ?: f.optLong("filesize_approx", 0L).takeIf { it > 0 }
+                    ?: (f.optDouble("tbr", 0.0) * 125 * j.optDouble("duration", 0.0)).toLong()
                 fmts += Fmt(
                     url = u, height = f.optInt("height", 0), vcodec = vc, acodec = ac,
                     protocol = proto, tbr = f.optDouble("tbr", 0.0),
                     lang = f.str("language"), langPref = f.optInt("language_preference", 0),
-                    headers = h
+                    headers = h, id = f.str("format_id"), size = size
                 )
             }
         }
